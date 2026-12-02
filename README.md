@@ -146,6 +146,18 @@ docker compose start backend
 
 > `docker-compose.yml` binds `127.0.0.1:8080` by default. In production, enable Basic auth and terminate HTTPS at a reverse proxy (Nginx, Caddy, or Traefik).
 
+## Quadlet
+
+`quadlet/` runs the same backend as a system service. It starts `serve` only.
+
+```bash
+sudo cp quadlet/crypt-tofu.container quadlet/crypt-tofu.volume /etc/containers/systemd/
+sudo systemctl daemon-reload
+sudo systemctl enable --now crypt-tofu.service
+```
+
+`systemctl status crypt-tofu` and `journalctl -u crypt-tofu` follow the container. State lives in the Podman volume `crypt-tofu`, mounted at `/data`. The service listens on `127.0.0.1:8080`. To require Basic auth, put `HTTP_BASIC_USERNAME` and `HTTP_BASIC_PASSWORD` in `/etc/crypt-tofu.env` and uncomment `EnvironmentFile=` in the container unit.
+
 ## Development
 
 ```bash

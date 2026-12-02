@@ -1,0 +1,23 @@
+[Unit]
+Description=CryptTofu HTTP state backend
+
+[Container]
+Image=ghcr.io/ginbun/crypt-tofu:latest
+ContainerName=crypt-tofu
+PublishPort=127.0.0.1:8080:8080
+Volume=crypt-tofu.volume:/data
+Environment=LISTEN_ADDR=0.0.0.0:8080
+Environment=STOOLAP_DSN=file:///data/tf-backend?sync=full
+Environment=ENFORCE_ENCRYPTED_STATE=true
+Environment=RUST_LOG=crypt_tofu=info,info
+# Optional Basic Auth. Put both variables in the file, then uncomment:
+# EnvironmentFile=/etc/crypt-tofu.env
+DropCapability=ALL
+NoNewPrivileges=true
+Pull=newer
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
