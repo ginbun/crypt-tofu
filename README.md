@@ -1,27 +1,27 @@
 # CryptTofu
 
-> Rust 包名 `crypt-tofu`，crate 路径 `crypt_tofu`，可执行文件 `crypt-tofu`。
+> Rust package name `crypt-tofu`, crate path `crypt_tofu`, executable `crypt-tofu`.
 
-精简、高效的 Terraform / OpenTofu HTTP State Backend，基于嵌入式 SQL 数据库 [Stoolap](https://stoolap.io/docs/data-types/json-support/) 原生 `JSON` 类型存储状态与锁，并内置从 `tf-http-mysql-backend`（PostgreSQL）一键迁移、按 [OpenTofu State Encryption](https://opentofu.org/docs/language/state/encryption/) (`v0`, PBKDF2 + AES-GCM) 格式并行加密导入的能力。
+A small, fast Terraform / OpenTofu HTTP state backend. It stores state and locks in the embedded SQL database [Stoolap](https://stoolap.io/docs/data-types/json-support/) using its native `JSON` type, and it can migrate `tf-http-mysql-backend` (PostgreSQL) in one step, encrypting rows in parallel into the [OpenTofu state encryption](https://opentofu.org/docs/language/state/encryption/) `v0` format (PBKDF2 + AES-GCM).
 
-## 核心特性
+## Features
 
-- **零外部数据库依赖**：内嵌 Stoolap MVCC 引擎，原生 `JSON` 字段校验与 `JSON_EXTRACT` 查询，支持 WAL 持久化（`sync=full`）与优雅退出自动 Checkpoint。
-- **完整 HTTP Backend 语义**：`GET` / `POST` / `PUT` / `PATCH` / `DELETE` / `LOCK` / `UNLOCK` + `/healthz`，严格遵守 `?ID=<lock-id>`、`423 Locked`、`409 Conflict` 规范。
-- **零多余序列化热路径**：`GET` 直接透传 Stoolap 中已校验的 JSON 字节，降低大状态文件内存与 CPU 开销。
-- **服务端加密强制护栏**：可选 `ENFORCE_ENCRYPTED_STATE=true`，拒绝未加密的明文 State 写入。
-- **PG -> Stoolap 加密迁移**：直接读取 `tf-http-mysql-backend` 的 `tf_http_states`（及可选 `tf_http_locks`），多核并行执行 PBKDF2 + AES-GCM 加密，输出 100% 兼容 OpenTofu 的 `v0` 密文状态，支持 `--dry-run`、`--verify`、`--prefix`、幂等跳过/覆盖策略，并自动打印匹配的 OpenTofu HCL 配置。
-- **安全细节**：Basic Auth 使用恒定时间比较（`subtle`）；派生密钥与口令使用 `zeroize` 自动清零；默认支持最大 64 MiB State 请求体。
+- **No external database.** An embedded Stoolap MVCC engine validates native `JSON` fields and serves `JSON_EXTRACT` queries, with WAL durability (`sync=full`) and an automatic checkpoint on graceful shutdown.
+- **Full HTTP backend semantics.** `GET` / `POST` / `PUT` / `PATCH` / `DELETE` / `LOCK` / `UNLOCK` plus `/healthz`, including `?ID=<lock-id>`, `423 Locked`, and `409 Conflict`.
+- **No extra serialization on the hot path.** `GET` returns the JSON bytes already validated in Stoolap, which keeps memory and CPU lower for large state files.
+- **Server-side encryption guard.** Set `ENFORCE_ENCRYPTED_STATE=true` to reject plaintext state writes.
+- **Encrypted PostgreSQL to Stoolap migration.** Reads `tf_http_states` from `tf-http-mysql-backend` (and optionally `tf_http_locks`), runs PBKDF2 + AES-GCM in parallel, and writes OpenTofu-compatible `v0` ciphertext. Supports `--dry-run`, `--verify`, `--prefix`, and skip/overwrite policies, then prints the matching OpenTofu HCL.
+- **Security details.** Basic auth uses a constant-time compare (`subtle`). Derived keys and passphrases are cleared with `zeroize`. The default maximum state body is 64 MiB.
 
-## 快速开始
+## Quick start
 
-### 1. 启动 HTTP Backend 服务
+### 1. Run the HTTP backend
 
 ```bash
-# 默认以 file://./data/tf-backend?sync=full 持久化存储并监听 0.0.0.0:8080
+# Persist to file://./data/tf-backend?sync=full and listen on 0.0.0.0:8080
 cargo run --release -- serve
 
-# 启用 Basic Auth 与强制加密状态写入
+# Enable Basic auth and require encrypted state writes
 HTTP_BASIC_USERNAME=tofu \
 HTTP_BASIC_PASSWORD=change-me \
 ENFORCE_ENCRYPTED_STATE=true \
@@ -29,12 +29,12 @@ STOOLAP_DSN="file://./data/tf-backend?sync=full" \
 cargo run --release -- serve
 ```
 
-不带子命令直接运行 `crypt-tofu` 等价于 `crypt-tofu serve`。
+Running `crypt-tofu` with no subcommand is the same as `crypt-tofu serve`.
 
-### 2. 从 `tf-http-mysql-backend` (PostgreSQL) 加密迁移导入 Stoolap
+### 2. Migrate `tf-http-mysql-backend` (PostgreSQL) into encrypted Stoolap state
 
 ```bash
-# 先试跑（不写入 Stoolap）
+# Dry run (does not write to Stoolap)
 crypt-tofu migrate \
   --pg-url "postgres://tf_backend:secret@localhost:5432/tf_backend" \
   --stoolap-dsn "file://./data/tf-backend?sync=full" \
@@ -43,7 +43,7 @@ crypt-tofu migrate \
   --dry-run \
   --verify
 
-# 正式迁移 + 写入后逐条回读解密校验
+# Migrate, then read each row back and confirm it decrypts to the original state
 TOFU_ENCRYPTION_PASSPHRASE="replace-with-strong-passphrase-at-least-16-chars" \
 crypt-tofu migrate \
   --pg-url "postgres://tf_backend:secret@localhost:5432/tf_backend" \
@@ -54,31 +54,31 @@ crypt-tofu migrate \
   --verify
 ```
 
-迁移参数说明：
+Migration flags:
 
-| 参数 | 环境变量 | 默认值 | 说明 |
+| Flag | Environment variable | Default | Description |
 | --- | --- | --- | --- |
-| `--pg-url` | `PG_DATABASE_URL` | 必填 | `tf-http-mysql-backend` 的 PostgreSQL 连接串 |
-| `--stoolap-dsn` | `STOOLAP_DSN` | `file://./data/tf-backend?sync=full` | 目标 Stoolap DSN |
-| `--passphrase` | `TOFU_ENCRYPTION_PASSPHRASE` | 加密时必填 | PBKDF2 口令（OpenTofu 要求至少 16 字符） |
-| `--key-provider-name` | `TOFU_KEY_PROVIDER_NAME` | `default` | 对应 `key_provider.pbkdf2.<name>` |
-| `--metadata-alias` | `TOFU_METADATA_ALIAS` | 无 | 可选，对应 OpenTofu `encrypted_metadata_alias` |
-| `--iterations` | `TOFU_PBKDF2_ITERATIONS` | `600000` | PBKDF2 迭代次数（最小 `200000`） |
-| `--hash-function` | `TOFU_PBKDF2_HASH` | `sha512` | `sha256` 或 `sha512` |
-| `--key-length` | `TOFU_PBKDF2_KEY_LENGTH` | `32` | `16` / `24` / `32`（对应 AES-128/192/256-GCM） |
-| `--aad` | `TOFU_AES_GCM_AAD` | 无 | 可选 AES-GCM Additional Authenticated Data |
-| `--prefix` | - | 无 | 仅迁移指定前缀的 `resource_key`（如 `/state/prod`） |
-| `--on-existing` | - | `skip` | 目标已存在时策略：`skip` / `overwrite` / `fail` |
-| `--already-encrypted` | - | `passthrough` | 源状态已加密时策略：`passthrough` / `skip` / `fail` |
-| `--include-locks` | - | `false` | 是否同时迁移 `tf_http_locks` |
-| `--no-encrypt` | - | `false` | 明文迁移（不加密） |
-| `--dry-run` | - | `false` | 仅试跑不落盘 |
-| `--verify` | - | `false` | 写入后回读解密核对与原始状态完全一致 |
-| `--concurrency` | - | CPU 核心数 | PBKDF2 并行计算并发数 |
+| `--pg-url` | `PG_DATABASE_URL` | required | PostgreSQL URL for `tf-http-mysql-backend` |
+| `--stoolap-dsn` | `STOOLAP_DSN` | `file://./data/tf-backend?sync=full` | Destination Stoolap DSN |
+| `--passphrase` | `TOFU_ENCRYPTION_PASSPHRASE` | required when encrypting | PBKDF2 passphrase (OpenTofu requires at least 16 characters) |
+| `--key-provider-name` | `TOFU_KEY_PROVIDER_NAME` | `default` | Matches `key_provider.pbkdf2.<name>` |
+| `--metadata-alias` | `TOFU_METADATA_ALIAS` | none | Optional OpenTofu `encrypted_metadata_alias` |
+| `--iterations` | `TOFU_PBKDF2_ITERATIONS` | `600000` | PBKDF2 iterations (minimum `200000`) |
+| `--hash-function` | `TOFU_PBKDF2_HASH` | `sha512` | `sha256` or `sha512` |
+| `--key-length` | `TOFU_PBKDF2_KEY_LENGTH` | `32` | `16` / `24` / `32` (AES-128/192/256-GCM) |
+| `--aad` | `TOFU_AES_GCM_AAD` | none | Optional AES-GCM additional authenticated data |
+| `--prefix` | - | none | Migrate only `resource_key` values with this prefix (for example `/state/prod`) |
+| `--on-existing` | - | `skip` | When the destination already exists: `skip` / `overwrite` / `fail` |
+| `--already-encrypted` | - | `passthrough` | When the source state is already encrypted: `passthrough` / `skip` / `fail` |
+| `--include-locks` | - | `false` | Also migrate `tf_http_locks` |
+| `--no-encrypt` | - | `false` | Migrate plaintext and skip encryption |
+| `--dry-run` | - | `false` | Simulate the migration and skip writes |
+| `--verify` | - | `false` | After writing, read back and confirm the decrypted state matches the source |
+| `--concurrency` | - | CPU count | Parallel PBKDF2 workers |
 
-### 3. OpenTofu 配置示例
+### 3. OpenTofu configuration
 
-迁移完成后，在 OpenTofu 项目中配置匹配参数（迁移结束时 CLI 也会自动打印对应 HCL）：
+After a migration, configure the OpenTofu project with the same parameters. The CLI also prints this HCL when the migration finishes.
 
 ```hcl
 variable "state_passphrase" {
@@ -112,28 +112,28 @@ terraform {
 }
 ```
 
-### 4. 检查与加解密辅助命令
+### 4. Inspect, encrypt, and decrypt
 
 ```bash
-# 查看 Stoolap 中所有 State（通过 Stoolap JSON_EXTRACT 提取加密版本/serial/lineage）与 Lock
+# List every state in Stoolap (encryption version, serial, and lineage via JSON_EXTRACT) and every lock
 crypt-tofu inspect --stoolap-dsn "file://./data/tf-backend?sync=full"
 
-# 同时校验所有加密 State 能否使用口令正常解密
+# Also check that every encrypted state decrypts with the passphrase
 TOFU_ENCRYPTION_PASSPHRASE="..." \
 crypt-tofu inspect --stoolap-dsn "file://./data/tf-backend?sync=full"
 
-# 单个 State JSON 加密 / 解密（支持文件或 stdin/stdout）
+# Encrypt or decrypt one state JSON file (files, or stdin/stdout)
 TOFU_ENCRYPTION_PASSPHRASE="..." crypt-tofu encrypt -i plain.tfstate -o enc.tfstate
 TOFU_ENCRYPTION_PASSPHRASE="..." crypt-tofu decrypt -i enc.tfstate -o plain.tfstate
 ```
 
-## Docker 部署
+## Docker
 
 ```bash
 docker compose up --build -d
 ```
 
-容器内执行迁移示例（Stoolap 为嵌入式文件数据库，请先停止正在运行的 `backend` 服务容器再对同一数据卷执行离线迁移或检查）：
+Stoolap is an embedded file database. Stop the running `backend` container before an offline migration or inspect against the same data volume:
 
 ```bash
 docker compose stop backend
@@ -144,9 +144,9 @@ docker compose run --rm \
 docker compose start backend
 ```
 
-> 安全提示：`docker-compose.yml` 默认仅绑定 `127.0.0.1:8080`，生产环境建议启用 Basic Auth 并在反向代理层（Nginx / Caddy / Traefik）终结 HTTPS。
+> `docker-compose.yml` binds `127.0.0.1:8080` by default. In production, enable Basic auth and terminate HTTPS at a reverse proxy (Nginx, Caddy, or Traefik).
 
-## 开发与测试
+## Development
 
 ```bash
 cargo fmt --all
@@ -154,4 +154,4 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test
 ```
 
-> `tests/tofu_e2e.rs` 在本机安装 `tofu` 时会自动启动真实 Stoolap HTTP Backend，模拟 PG 状态加密迁移并调用真实 `tofu init` / `tofu output` / `tofu apply` 验证全链路兼容性。
+> When `tofu` is installed, `tests/tofu_e2e.rs` starts the Stoolap HTTP backend, migrates an encrypted state as if it came from PostgreSQL, and runs real `tofu init`, `tofu output`, and `tofu apply` to check compatibility.
