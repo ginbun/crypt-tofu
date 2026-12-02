@@ -67,13 +67,26 @@ async fn handle_request(
         .map(String::as_str)
         .filter(|id| !id.is_empty());
 
-    let resp = match method.as_str() {
-        "GET" => handle_get(&app_state, &resource_key).await,
-        "POST" | "PUT" | "PATCH" => handle_write(&app_state, &resource_key, lock_id, &body).await,
-        "DELETE" => handle_delete(&app_state, &resource_key, lock_id).await,
-        "LOCK" => handle_lock(&app_state, &resource_key, &body).await,
-        "UNLOCK" => handle_unlock(&app_state, &resource_key, lock_id, &body).await,
-        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    // Existing stacks set lock_method=POST and unlock_method=DELETE on a
+    // `/lock` suffix of the state URL. That body is lock info, not state.
+    let resp = if let Some(state_key) = lock_endpoint_state_key(&resource_key) {
+        match method.as_str() {
+            "GET" => handle_get_lock(&app_state, &state_key).await,
+            "POST" | "PUT" | "PATCH" | "LOCK" => handle_lock(&app_state, &state_key, &body).await,
+            "DELETE" | "UNLOCK" => handle_unlock(&app_state, &state_key, lock_id, &body).await,
+            _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        }
+    } else {
+        match method.as_str() {
+            "GET" => handle_get(&app_state, &resource_key).await,
+            "POST" | "PUT" | "PATCH" => {
+                handle_write(&app_state, &resource_key, lock_id, &body).await
+            }
+            "DELETE" => handle_delete(&app_state, &resource_key, lock_id).await,
+            "LOCK" => handle_lock(&app_state, &resource_key, &body).await,
+            "UNLOCK" => handle_unlock(&app_state, &resource_key, lock_id, &body).await,
+            _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        }
     };
 
     log_request(&method, &resource_key, resp.status(), started);
@@ -88,6 +101,17 @@ fn log_request(method: &Method, resource_key: &str, status: StatusCode, started:
         elapsed_ms = started.elapsed().as_millis() as u64,
         "handled http backend request",
     );
+}
+
+/// `/state/prod/lock` (optional trailing slash) is the lock for `/state/prod`.
+fn lock_endpoint_state_key(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('/');
+    let parent = trimmed.strip_suffix("/lock")?;
+    if parent.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(parent.to_string())
+    }
 }
 
 async fn handle_get(app_state: &AppState, resource_key: &str) -> Response {
@@ -155,6 +179,17 @@ async fn handle_delete(
         }
         Err(err) => {
             error!(resource_key, %err, "failed to delete state");
+            internal_error_response()
+        }
+    }
+}
+
+async fn handle_get_lock(app_state: &AppState, resource_key: &str) -> Response {
+    match app_state.store.get_lock_raw(resource_key).await {
+        Ok(Some(raw_json)) => raw_json_response(StatusCode::OK, raw_json),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => {
+            error!(resource_key, %err, "failed to get lock");
             internal_error_response()
         }
     }
@@ -781,6 +816,139 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(enc.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn post_lock_suffix_locks_parent_state_even_when_encryption_is_enforced() {
+        let app = test_app(None, true);
+        let lock_body = json!({
+            "ID": "lock-1",
+            "Operation": "OperationTypePlan",
+            "Info": "",
+            "Who": "baize@laptop-1",
+            "Version": "1.13.10",
+            "Created": "2026-12-02T10:09:24.657571173Z",
+            "Path": ""
+        })
+        .to_string();
+
+        let locked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/state/demo/lock")
+                    .method("POST")
+                    .body(Body::from(lock_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(locked.status(), StatusCode::OK);
+
+        // The lock is held on the parent state, not stored as a state document.
+        let state_untouched = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/state/demo")
+                    .method("GET")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(state_untouched.status(), StatusCode::NOT_FOUND);
+
+        let second = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/state/demo/lock/")
+                    .method("POST")
+                    .body(Body::from(lock_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::LOCKED);
+
+        let write_blocked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/state/demo")
+                    .method("POST")
+                    .body(Body::from(
+                        json!({
+                            "encryption_version": "v0",
+                            "encrypted_data": "abc",
+                            "meta": {}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(write_blocked.status(), StatusCode::LOCKED);
+
+        let write_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/state/demo?ID=lock-1")
+                    .method("POST")
+                    .body(Body::from(
+                        json!({
+                            "encryption_version": "v0",
+                            "encrypted_data": "abc",
+                            "meta": {}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(write_ok.status(), StatusCode::OK);
+
+        let wrong_unlock = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/state/demo/lock")
+                    .method("DELETE")
+                    .body(Body::from(json!({"ID":"other"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_unlock.status(), StatusCode::CONFLICT);
+
+        let unlock = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/state/demo/lock")
+                    .method("DELETE")
+                    .body(Body::from(lock_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unlock.status(), StatusCode::OK);
+
+        let lock_gone = app
+            .oneshot(
+                Request::builder()
+                    .uri("/state/demo/lock")
+                    .method("GET")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lock_gone.status(), StatusCode::NOT_FOUND);
     }
 
     struct FailingStore;

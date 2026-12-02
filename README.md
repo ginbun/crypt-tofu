@@ -7,7 +7,7 @@ A small, fast Terraform / OpenTofu HTTP state backend. It stores state and locks
 ## Features
 
 - **No external database.** An embedded Stoolap MVCC engine validates native `JSON` fields and serves `JSON_EXTRACT` queries, with WAL durability (`sync=full`) and an automatic checkpoint on graceful shutdown.
-- **Full HTTP backend semantics.** `GET` / `POST` / `PUT` / `PATCH` / `DELETE` / `LOCK` / `UNLOCK` plus `/healthz`, including `?ID=<lock-id>`, `423 Locked`, and `409 Conflict`.
+- **Full HTTP backend semantics.** `GET` / `POST` / `PUT` / `PATCH` / `DELETE` / `LOCK` / `UNLOCK` plus `/healthz`, including `?ID=<lock-id>`, `423 Locked`, and `409 Conflict`. A path that ends in `/lock` locks the parent state: `POST` acquires the lock and `DELETE` releases it, so existing `lock_method = "POST"` / `unlock_method = "DELETE"` configs keep working. The lock payload is not a state document and is not subject to encryption enforcement.
 - **No extra serialization on the hot path.** `GET` returns the JSON bytes already validated in Stoolap, which keeps memory and CPU lower for large state files.
 - **Server-side encryption guard.** Set `ENFORCE_ENCRYPTED_STATE=true` to reject plaintext state writes.
 - **Encrypted PostgreSQL to Stoolap migration.** Reads `tf_http_states` from `tf-http-mysql-backend` (and optionally `tf_http_locks`), runs PBKDF2 + AES-GCM in parallel, and writes OpenTofu-compatible `v0` ciphertext. Supports `--dry-run`, `--verify`, `--prefix`, and skip/overwrite policies, then prints the matching OpenTofu HCL.
