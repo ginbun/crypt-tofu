@@ -1,0 +1,21 @@
+services:
+  backend:
+    build: .
+    container_name: crypt-tofu
+    environment:
+      LISTEN_ADDR: 0.0.0.0:8080
+      STOOLAP_DSN: file:///data/tf-backend?sync=full
+      ENFORCE_ENCRYPTED_STATE: "true"
+      RUST_LOG: crypt_tofu=info,info
+      # Optional HTTP Basic Auth (set both or neither):
+      # HTTP_BASIC_USERNAME: tofu
+      # HTTP_BASIC_PASSWORD: change-me
+    ports:
+      # Bind to localhost by default; terminate TLS + auth via a reverse proxy before exposing externally
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - stoolap_data:/data
+    restart: unless-stopped
+
+volumes:
+  stoolap_data:
