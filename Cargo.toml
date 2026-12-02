@@ -5,7 +5,7 @@ edition = "2024"
 description = "CryptTofu: Terraform/OpenTofu HTTP state backend powered by Stoolap with OpenTofu-compatible encrypted PostgreSQL migration"
 
 [dependencies]
-aes = "0.8"
+aes = "0.9"
 aes-gcm = "0.10"
 anyhow = "1.0"
 async-trait = "0.1"
