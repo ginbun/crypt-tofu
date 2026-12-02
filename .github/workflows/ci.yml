@@ -102,43 +102,6 @@ jobs:
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
 
       # Vulnerabilities always fail the job. `--deny unsound` also fails on unsound advisories.
-      # Two transitive warnings are reported and left non-blocking: sqlx pulls a yanked
-      # sha2 0.11.2, and stoolap pulls unmaintained chrono (no fixed upgrade).
+      # stoolap pulls unmaintained chrono, which has no fixed upgrade and stays non-blocking.
       - name: Audit Cargo.lock
         run: cargo audit --deny unsound
-
-  image:
-    name: container image
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 1
-
-      - name: Validate Compose file
-        run: docker compose config --quiet
-
-      # Build only. This job has no registry credentials and does not push.
-      - name: Build image
-        run: docker build --pull -t crypt-tofu:ci .
-
-      - name: Smoke test
-        run: |
-          docker run -d --name crypt-tofu-ci \
-            --cap-drop ALL \
-            --security-opt no-new-privileges \
-            -p 127.0.0.1:8080:8080 \
-            crypt-tofu:ci
-          trap 'docker logs crypt-tofu-ci; docker rm -f crypt-tofu-ci >/dev/null' EXIT
-          for _ in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8080/healthz; then
-              trap - EXIT
-              docker rm -f crypt-tofu-ci >/dev/null
-              exit 0
-            fi
-            sleep 1
-          done
-          exit 1

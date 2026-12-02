@@ -1,0 +1,120 @@
+# Publishes the container image for a published GitHub release.
+# The workflow token can write packages and read the repository. It cannot push git commits.
+name: Release image
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  image:
+    name: publish container image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          ref: refs/tags/${{ github.event.release.tag_name }}
+
+      - name: Image name
+        run: |
+          repository="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          printf 'IMAGE=ghcr.io/%s\n' "$repository" >> "$GITHUB_ENV"
+
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: |
+            latest=false
+          tags: |
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable={{is_default_tag}}
+
+      - name: Validate Compose file
+        run: docker compose config --quiet
+
+      - name: Build image
+        env:
+          LABELS: ${{ steps.meta.outputs.labels }}
+        run: |
+          args=()
+          while IFS= read -r label; do
+            [ -n "$label" ] || continue
+            args+=(--label "$label")
+          done <<< "$LABELS"
+          docker build --pull -t crypt-tofu:release "${args[@]}" .
+
+      - name: Smoke test
+        run: |
+          docker run -d --name crypt-tofu-release \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            -p 127.0.0.1:8080:8080 \
+            crypt-tofu:release
+          trap 'docker logs crypt-tofu-release; docker rm -f crypt-tofu-release >/dev/null' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/healthz; then
+              trap - EXIT
+              docker rm -f crypt-tofu-release >/dev/null
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Push image
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          count=0
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            docker tag crypt-tofu:release "$tag"
+            docker push "$tag"
+            count=$((count + 1))
+          done <<< "$TAGS"
+          [ "$count" -gt 0 ]
+
+      - name: Make package public
+        if: github.event.repository.private == false
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          package="$(printf '%s' "${GITHUB_REPOSITORY##*/}" | tr '[:upper:]' '[:lower:]')"
+          set +e
+          status="$(gh api --method PUT \
+            -H "Accept: application/vnd.github+json" \
+            "/user/packages/container/${package}/visibility" \
+            -f visibility=public \
+            --silent \
+            -i | awk '/^HTTP/{code=$2} END{print code}')"
+          set -e
+          if [ "$status" = "200" ] || [ "$status" = "204" ]; then
+            exit 0
+          fi
+          echo "::warning::Image pushed to GHCR, but package visibility was not changed (HTTP ${status:-unknown}). Set the package to public if pulls are rejected."
