@@ -37,7 +37,7 @@ jobs:
 
       # 1.98.1 matches Dockerfile `rust:1.98-*` and the toolchain used to develop this repo.
       - name: Install Rust 1.98.1
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # 2026-11-14
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 2026-11-14
         with:
           toolchain: 1.98.1
           components: rustfmt, clippy
