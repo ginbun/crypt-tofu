@@ -273,7 +273,7 @@ pub fn encrypt_state(plain_state: &Value, cfg: &EncryptionConfig) -> Result<Valu
     let plain_bytes = serde_json::to_vec(plain_state)?;
 
     let mut salt = vec![0u8; cfg.salt_length];
-    getrandom::getrandom(&mut salt).map_err(|e| CryptoError::Random(e.to_string()))?;
+    getrandom::fill(&mut salt).map_err(|e| CryptoError::Random(e.to_string()))?;
 
     let key = derive_pbkdf2_key(
         cfg.passphrase.as_bytes(),
@@ -284,7 +284,7 @@ pub fn encrypt_state(plain_state: &Value, cfg: &EncryptionConfig) -> Result<Valu
     );
 
     let mut nonce = [0u8; GCM_NONCE_LEN];
-    getrandom::getrandom(&mut nonce).map_err(|e| CryptoError::Random(e.to_string()))?;
+    getrandom::fill(&mut nonce).map_err(|e| CryptoError::Random(e.to_string()))?;
 
     let ciphertext = aes_gcm_encrypt(&key, &nonce, &plain_bytes, &cfg.aad)?;
 
