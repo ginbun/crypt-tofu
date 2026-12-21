@@ -61,4 +61,5 @@ pub struct ServerConfig {
     pub basic_auth: Option<BasicAuth>,
     pub max_body_bytes: usize,
     pub enforce_encrypted_state: bool,
+    pub state_history_limit: usize,
 }

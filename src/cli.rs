@@ -19,7 +19,7 @@ use crate::{
         Pbkdf2Hash, decrypt_state, encrypt_state, is_encrypted_state,
     },
     migrate::{AlreadyEncryptedPolicy, MigrateOptions, OnExisting, migrate_from_postgres},
-    store::{StateStore, StoolapStore},
+    store::{DEFAULT_STATE_HISTORY_LIMIT, RollbackResult, StateStore, StoolapStore},
 };
 
 const DEFAULT_STOOLAP_DSN: &str = "file://./data/tf-backend?sync=full";
@@ -47,6 +47,10 @@ enum Command {
     Migrate(MigrateArgs),
     /// Inspect stored states and locks in Stoolap (optionally verify decryption with passphrase)
     Inspect(InspectArgs),
+    /// List historical versions of stored states (or dump a specific version's JSON)
+    Versions(VersionsArgs),
+    /// Roll back a state to a previous historical version
+    Rollback(RollbackArgs),
     /// Encrypt a plaintext state JSON file (or stdin) into OpenTofu v0 encrypted format
     Encrypt(CryptoIoArgs),
     /// Decrypt an OpenTofu v0 encrypted state JSON file (or stdin) into plaintext JSON
@@ -78,6 +82,14 @@ struct ServeArgs {
     /// Reject plaintext state uploads lacking OpenTofu `encryption_version`
     #[arg(long, env = "ENFORCE_ENCRYPTED_STATE", default_value_t = false)]
     enforce_encrypted_state: bool,
+
+    /// Maximum number of historical versions retained per state key (0 disables history)
+    #[arg(
+        long,
+        env = "STATE_HISTORY_LIMIT",
+        default_value_t = DEFAULT_STATE_HISTORY_LIMIT
+    )]
+    state_history_limit: usize,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -196,6 +208,56 @@ struct InspectArgs {
 }
 
 #[derive(Args, Debug)]
+struct VersionsArgs {
+    /// Resource key to inspect history for (e.g. /state/prod). Lists all keys if omitted.
+    #[arg(value_name = "RESOURCE_KEY")]
+    resource_key: Option<String>,
+
+    /// Stoolap DSN
+    #[arg(long, env = "STOOLAP_DSN", default_value = DEFAULT_STOOLAP_DSN)]
+    stoolap_dsn: String,
+
+    /// Maximum number of historical versions to display
+    #[arg(long)]
+    limit: Option<usize>,
+
+    /// Print the raw JSON payload of a specific version number to stdout
+    #[arg(long, requires = "resource_key")]
+    show: Option<i64>,
+}
+
+#[derive(Args, Debug)]
+struct RollbackArgs {
+    /// Resource key to roll back (e.g. /state/prod)
+    #[arg(value_name = "RESOURCE_KEY")]
+    resource_key: String,
+
+    /// Version number to restore (defaults to the latest historical version)
+    #[arg(long, short = 'v')]
+    version: Option<i64>,
+
+    /// Stoolap DSN
+    #[arg(long, env = "STOOLAP_DSN", default_value = DEFAULT_STOOLAP_DSN)]
+    stoolap_dsn: String,
+
+    /// Maximum number of historical versions retained per state key (0 disables history)
+    #[arg(
+        long,
+        env = "STATE_HISTORY_LIMIT",
+        default_value_t = DEFAULT_STATE_HISTORY_LIMIT
+    )]
+    state_history_limit: usize,
+
+    /// Allow rollback even if the resource key currently holds an active lock
+    #[arg(long, default_value_t = false)]
+    force: bool,
+
+    /// Preview which version would be restored without modifying Stoolap
+    #[arg(long, default_value_t = false)]
+    dry_run: bool,
+}
+
+#[derive(Args, Debug)]
 struct CryptoIoArgs {
     /// Input JSON file path (reads from stdin if omitted or '-')
     #[arg(short, long)]
@@ -216,6 +278,8 @@ pub async fn run() -> Result<()> {
         Some(Command::Serve(args)) => run_serve(args).await,
         Some(Command::Migrate(args)) => run_migrate(args).await,
         Some(Command::Inspect(args)) => run_inspect(args).await,
+        Some(Command::Versions(args)) => run_versions(args).await,
+        Some(Command::Rollback(args)) => run_rollback(args).await,
         Some(Command::Encrypt(args)) => run_crypto_io(args, true),
         Some(Command::Decrypt(args)) => run_crypto_io(args, false),
     }
@@ -229,10 +293,11 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         basic_auth,
         max_body_bytes: args.max_body_bytes,
         enforce_encrypted_state: args.enforce_encrypted_state,
+        state_history_limit: args.state_history_limit,
     };
 
     let store = Arc::new(
-        StoolapStore::open(&cfg.stoolap_dsn)
+        StoolapStore::open_with_history_limit(&cfg.stoolap_dsn, cfg.state_history_limit)
             .with_context(|| format!("failed to open Stoolap database '{}'", cfg.stoolap_dsn))?,
     );
 
@@ -250,6 +315,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         listen_addr = %cfg.listen_addr,
         stoolap_dsn = %cfg.stoolap_dsn,
         enforce_encrypted_state = cfg.enforce_encrypted_state,
+        state_history_limit = cfg.state_history_limit,
         "crypt-tofu listening",
     );
 
@@ -396,6 +462,148 @@ async fn run_inspect(args: InspectArgs) -> Result<()> {
     Ok(())
 }
 
+async fn run_versions(args: VersionsArgs) -> Result<()> {
+    let store = StoolapStore::open(&args.stoolap_dsn)
+        .with_context(|| format!("failed to open Stoolap database '{}'", args.stoolap_dsn))?;
+
+    if let Some(version) = args.show {
+        let key = args
+            .resource_key
+            .as_deref()
+            .ok_or_else(|| anyhow!("resource key is required when using --show"))?;
+        let raw = store.get_state_version_raw(key, version).await?;
+        store.close()?;
+        match raw {
+            Some(json_str) => {
+                println!("{json_str}");
+                return Ok(());
+            }
+            None => bail!("version {version} not found for resource key '{key}'"),
+        }
+    }
+
+    if let Some(ref key) = args.resource_key {
+        match store.get_state_summary(key).await? {
+            Some(cur) => {
+                let mode = cur.encryption_version.as_deref().unwrap_or("plaintext");
+                let serial = cur
+                    .serial
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                let lineage = cur.lineage.as_deref().unwrap_or("-");
+                println!(
+                    "Current state for {}:\n  mode={}  serial={}  lineage={}  updated_at={}\n",
+                    cur.resource_key, mode, serial, lineage, cur.updated_at
+                );
+            }
+            None => {
+                println!("Current state for {key}: <none>\n");
+            }
+        }
+    }
+
+    let versions = store
+        .list_state_versions(args.resource_key.as_deref(), args.limit)
+        .await?;
+    store.close()?;
+
+    println!("Historical versions ({}):", versions.len());
+    for v in &versions {
+        let mode = v.encryption_version.as_deref().unwrap_or("plaintext");
+        let serial = v
+            .serial
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let lineage = v.lineage.as_deref().unwrap_or("-");
+        println!(
+            "  {}  v{}  op={}  mode={}  serial={}  lineage={}  created_at={}",
+            v.resource_key, v.version, v.operation, mode, serial, lineage, v.created_at
+        );
+    }
+
+    Ok(())
+}
+
+async fn run_rollback(args: RollbackArgs) -> Result<()> {
+    let store = StoolapStore::open_with_history_limit(&args.stoolap_dsn, args.state_history_limit)
+        .with_context(|| format!("failed to open Stoolap database '{}'", args.stoolap_dsn))?;
+
+    let target_version = match args.version {
+        Some(v) => v,
+        None => match store.latest_state_version(&args.resource_key).await? {
+            Some(v) => v,
+            None => {
+                store.close()?;
+                bail!(
+                    "no historical versions found for resource key '{}'",
+                    args.resource_key
+                );
+            }
+        },
+    };
+
+    if args.dry_run {
+        if !args.force
+            && let Some(lock_info) = store.get_lock_raw(&args.resource_key).await?
+        {
+            store.close()?;
+            bail!(
+                "resource key '{}' is currently locked ({}); pass --force to override",
+                args.resource_key,
+                lock_info
+            );
+        }
+        let exists = store
+            .get_state_version_raw(&args.resource_key, target_version)
+            .await?
+            .is_some();
+        store.close()?;
+        if !exists {
+            bail!(
+                "version {target_version} not found for resource key '{}'",
+                args.resource_key
+            );
+        }
+        println!(
+            "DRY RUN: would roll back '{}' to version v{}",
+            args.resource_key, target_version
+        );
+        return Ok(());
+    }
+
+    let result = store
+        .rollback_state_version(&args.resource_key, target_version, args.force)
+        .await?;
+    store.close()?;
+
+    match result {
+        RollbackResult::RolledBack {
+            restored_version,
+            archived_version,
+        } => match archived_version {
+            Some(prev) => println!(
+                "Rolled back '{}' to version v{} (previous live state archived as v{})",
+                args.resource_key, restored_version, prev
+            ),
+            None => println!(
+                "Rolled back '{}' to version v{}",
+                args.resource_key, restored_version
+            ),
+        },
+        RollbackResult::VersionNotFound => bail!(
+            "version {target_version} not found for resource key '{}'",
+            args.resource_key
+        ),
+        RollbackResult::Locked(lock_info) => bail!(
+            "resource key '{}' is currently locked ({}); pass --force to override",
+            args.resource_key,
+            lock_info
+        ),
+    }
+
+    Ok(())
+}
+
 fn run_crypto_io(args: CryptoIoArgs, do_encrypt: bool) -> Result<()> {
     let cfg = args.crypto.into_config()?;
 
@@ -481,5 +689,61 @@ mod tests {
         let conflict =
             Cli::try_parse_from(["crypt-tofu", "--listen-addr", "127.0.0.1:9002", "serve"]);
         assert!(conflict.is_err());
+    }
+
+    #[test]
+    fn cli_parses_history_limit_versions_and_rollback_subcommands() {
+        let serve_cli =
+            Cli::try_parse_from(["crypt-tofu", "serve", "--state-history-limit", "25"]).unwrap();
+        match serve_cli.command {
+            Some(Command::Serve(args)) => assert_eq!(args.state_history_limit, 25),
+            other => panic!("expected Serve subcommand, got {other:?}"),
+        }
+
+        let versions_cli = Cli::try_parse_from([
+            "crypt-tofu",
+            "versions",
+            "/state/prod",
+            "--limit",
+            "10",
+            "--show",
+            "2",
+        ])
+        .unwrap();
+        match versions_cli.command {
+            Some(Command::Versions(args)) => {
+                assert_eq!(args.resource_key.as_deref(), Some("/state/prod"));
+                assert_eq!(args.limit, Some(10));
+                assert_eq!(args.show, Some(2));
+            }
+            other => panic!("expected Versions subcommand, got {other:?}"),
+        }
+
+        // --show requires a resource key
+        let show_without_key = Cli::try_parse_from(["crypt-tofu", "versions", "--show", "2"]);
+        assert!(show_without_key.is_err());
+
+        let rollback_cli = Cli::try_parse_from([
+            "crypt-tofu",
+            "rollback",
+            "/state/prod",
+            "--version",
+            "3",
+            "--force",
+            "--dry-run",
+            "--state-history-limit",
+            "15",
+        ])
+        .unwrap();
+        match rollback_cli.command {
+            Some(Command::Rollback(args)) => {
+                assert_eq!(args.resource_key, "/state/prod");
+                assert_eq!(args.version, Some(3));
+                assert!(args.force);
+                assert!(args.dry_run);
+                assert_eq!(args.state_history_limit, 15);
+            }
+            other => panic!("expected Rollback subcommand, got {other:?}"),
+        }
     }
 }

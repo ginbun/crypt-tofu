@@ -10,6 +10,7 @@ A small, fast Terraform / OpenTofu HTTP state backend. It stores state and locks
 - **Full HTTP backend semantics.** `GET` / `POST` / `PUT` / `PATCH` / `DELETE` / `LOCK` / `UNLOCK` plus `/healthz`, including `?ID=<lock-id>`, `423 Locked`, and `409 Conflict`. A path that ends in `/lock` locks the parent state: `POST` acquires the lock and `DELETE` releases it, so existing `lock_method = "POST"` / `unlock_method = "DELETE"` configs keep working. The lock payload is not a state document and is not subject to encryption enforcement.
 - **No extra serialization on the hot path.** `GET` returns the JSON bytes already validated in Stoolap, which keeps memory and CPU lower for large state files.
 - **Server-side encryption guard.** Set `ENFORCE_ENCRYPTED_STATE=true` to reject plaintext state writes.
+- **State version history & CLI rollback.** Overwrites and deletes automatically archive the previous state in `tf_http_state_versions` (configurable via `STATE_HISTORY_LIMIT`, default `50`; set `0` to disable). Use `crypt-tofu versions` and `crypt-tofu rollback` to inspect history and restore prior versions.
 - **Encrypted PostgreSQL to Stoolap migration.** Reads `tf_http_states` from `tf-http-mysql-backend` (and optionally `tf_http_locks`), runs PBKDF2 + AES-GCM in parallel, and writes OpenTofu-compatible `v0` ciphertext. Supports `--dry-run`, `--verify`, `--prefix`, and skip/overwrite policies, then prints the matching OpenTofu HCL.
 - **Security details.** Basic auth uses a constant-time compare (`subtle`). Derived keys and passphrases are cleared with `zeroize`. The default maximum state body is 64 MiB.
 
@@ -21,10 +22,11 @@ A small, fast Terraform / OpenTofu HTTP state backend. It stores state and locks
 # Persist to file://./data/tf-backend?sync=full and listen on 0.0.0.0:8080
 cargo run --release -- serve
 
-# Enable Basic auth and require encrypted state writes
+# Enable Basic auth, require encrypted state writes, and keep up to 50 historical versions per key
 HTTP_BASIC_USERNAME=tofu \
 HTTP_BASIC_PASSWORD=change-me \
 ENFORCE_ENCRYPTED_STATE=true \
+STATE_HISTORY_LIMIT=50 \
 STOOLAP_DSN="file://./data/tf-backend?sync=full" \
 cargo run --release -- serve
 ```
@@ -112,7 +114,7 @@ terraform {
 }
 ```
 
-### 4. Inspect, encrypt, and decrypt
+### 4. Inspect, versions, rollback, encrypt, and decrypt
 
 ```bash
 # List every state in Stoolap (encryption version, serial, and lineage via JSON_EXTRACT) and every lock
@@ -121,6 +123,16 @@ crypt-tofu inspect --stoolap-dsn "file://./data/tf-backend?sync=full"
 # Also check that every encrypted state decrypts with the passphrase
 TOFU_ENCRYPTION_PASSPHRASE="..." \
 crypt-tofu inspect --stoolap-dsn "file://./data/tf-backend?sync=full"
+
+# List historical versions for one key (or omit the key to list all keys)
+crypt-tofu versions /state/prod --stoolap-dsn "file://./data/tf-backend?sync=full"
+
+# Print a specific historical version's raw JSON (can be piped to `crypt-tofu decrypt`)
+crypt-tofu versions /state/prod --show 2 --stoolap-dsn "file://./data/tf-backend?sync=full"
+
+# Roll back to the latest historical version (or pass --version N; --dry-run previews without writing)
+crypt-tofu rollback /state/prod --stoolap-dsn "file://./data/tf-backend?sync=full"
+crypt-tofu rollback /state/prod --version 2 --stoolap-dsn "file://./data/tf-backend?sync=full"
 
 # Encrypt or decrypt one state JSON file (files, or stdin/stdout)
 TOFU_ENCRYPTION_PASSPHRASE="..." crypt-tofu encrypt -i plain.tfstate -o enc.tfstate
